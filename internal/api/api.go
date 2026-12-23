@@ -154,6 +154,46 @@ func (a *Client) SSHKeys(ctx context.Context) ([]client.SshKey, error) {
 	}
 }
 
+func (a *Client) Servers(ctx context.Context) ([]client.Server, error) {
+	var out []client.Server
+	var cursor *string
+	for {
+		r, err := a.c.ListServersServersGetWithResponse(ctx,
+			&client.ListServersServersGetParams{Limit: limit(), Cursor: cursor})
+		if err := check(code(r, err), body(r, err), err, 200); err != nil {
+			return nil, err
+		}
+		page, err := decode[client.ServerList](r.Body)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, page.Data...)
+		if cursor = page.NextCursor; cursor == nil {
+			return out, nil
+		}
+	}
+}
+
+func (a *Client) Volumes(ctx context.Context) ([]client.Volume, error) {
+	var out []client.Volume
+	var cursor *string
+	for {
+		r, err := a.c.ListVolumesVolumesGetWithResponse(ctx,
+			&client.ListVolumesVolumesGetParams{Limit: limit(), Cursor: cursor})
+		if err := check(code(r, err), body(r, err), err, 200); err != nil {
+			return nil, err
+		}
+		page, err := decode[client.VolumeList](r.Body)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, page.Data...)
+		if cursor = page.NextCursor; cursor == nil {
+			return out, nil
+		}
+	}
+}
+
 func (a *Client) Server(ctx context.Context, id string) (*client.Server, error) {
 	r, err := a.c.GetServerServersServerIdGetWithResponse(ctx, id)
 	if err := check(code(r, err), body(r, err), err, 200); err != nil {
@@ -178,6 +218,32 @@ func (a *Client) SSHAccess(ctx context.Context, serverID string) (*client.SshAcc
 	return decode[client.SshAccess](r.Body)
 }
 
+// Usage is the project's usage of a UTC month (YYYY-MM; empty for this month).
+func (a *Client) Usage(ctx context.Context, month string) (*Usage, error) {
+	params := &client.GetUsageUsageGetParams{}
+	if month != "" {
+		params.Month = &month
+	}
+	r, err := a.c.GetUsageUsageGetWithResponse(ctx, params)
+	if err := check(code(r, err), body(r, err), err, 200); err != nil {
+		return nil, err
+	}
+	return decode[Usage](r.Body)
+}
+
+// Usage is client.Usage with GPU-hours as float64: the generated float32 would
+// show 33122.1234 as 33122.125.
+type Usage struct {
+	client.Usage
+	TotalGpuHours float64       `json:"total_gpu_hours"`
+	Servers       []UsageServer `json:"servers"`
+}
+
+type UsageServer struct {
+	client.UsageServer
+	GpuHours float64 `json:"gpu_hours"`
+}
+
 // --- writes ------------------------------------------------------------------------
 
 func (a *Client) CreateServer(ctx context.Context, in client.ServerCreate, idempotencyKey string) (*client.Server, error) {
@@ -187,6 +253,12 @@ func (a *Client) CreateServer(ctx context.Context, in client.ServerCreate, idemp
 		return nil, err
 	}
 	return decode[client.Server](r.Body)
+}
+
+// ServerAction runs start, stop, park or resume; the server then reports busy until it's done.
+func (a *Client) ServerAction(ctx context.Context, id, action string) error {
+	r, err := a.c.ServerActionServersServerIdActionsPostWithResponse(ctx, id, client.ServerAction{Action: action})
+	return check(code(r, err), body(r, err), err, 202)
 }
 
 func (a *Client) DeleteServer(ctx context.Context, id string) error {

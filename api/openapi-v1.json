@@ -725,7 +725,7 @@
         "additionalProperties": false,
         "properties": {
           "action": {
-            "description": "start, stop, reboot, park (frees the GPU, stops GPU billing, keeps the disk) or resume (from parked)",
+            "description": "start, stop, reboot, park (releases the GPU, stops GPU billing, keeps the disk) or resume (from parked)",
             "title": "Action",
             "type": "string"
           },

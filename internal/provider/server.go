@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -12,10 +13,10 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 
@@ -26,11 +27,19 @@ import (
 const (
 	defaultCreateTimeout = 20 * time.Minute
 	defaultDeleteTimeout = 10 * time.Minute
+	defaultUpdateTimeout = 45 * time.Minute // parking and resuming can take 20 minutes each
+
+	running, stopped, parked = "running", "stopped", "parked" // power_state
+
+	// Private state key: true from import until the first update. Some launch
+	// options (user_data, delete_disk_with_server) can't be read back from the API.
+	importedKey = "imported"
 )
 
 // infinitecompute_server: POST /servers with the console's launch rules, then
-// wait for active. Everything but ssh_access replaces the server; ssh_access
-// opens or closes SSH access in place.
+// wait for active. power_state (start, stop, park, resume) and ssh_access change
+// in place. The API can't change anything else about a server, so the rest
+// replaces it, but only when it really differs: see ModifyPlan.
 type serverResource struct{ c *api.Client }
 
 type serverModel struct {
@@ -42,6 +51,7 @@ type serverModel struct {
 	DiskGB               types.Int64    `tfsdk:"disk_gb"`
 	UserData             types.String   `tfsdk:"user_data"`
 	DeleteDiskWithServer types.Bool     `tfsdk:"delete_disk_with_server"`
+	PowerState           types.String   `tfsdk:"power_state"`
 	SSHAccess            types.Object   `tfsdk:"ssh_access"`
 	Status               types.String   `tfsdk:"status"`
 	Site                 types.String   `tfsdk:"site"`
@@ -72,18 +82,23 @@ func (r *serverResource) Schema(ctx context.Context, _ resource.SchemaRequest, r
 		Attributes: map[string]schema.Attribute{
 			"id":          schema.StringAttribute{Computed: true, PlanModifiers: keep},
 			"name":        schema.StringAttribute{Required: true, PlanModifiers: replace},
-			"server_type": schema.StringAttribute{Required: true, PlanModifiers: replace, Description: "A server type's name or id; see the infinitecompute_server_type data source."},
-			"image":       schema.StringAttribute{Required: true, PlanModifiers: replace, Description: "An image id (or name) built for the type's GPU; see the infinitecompute_image data source."},
+			"server_type": schema.StringAttribute{Required: true, Description: "A server type's name or id; see the infinitecompute_server_type data source."},
+			"image":       schema.StringAttribute{Required: true, Description: "An image id (or name) built for the type's GPU; see the infinitecompute_image data source."},
 			"ssh_key":     schema.StringAttribute{Required: true, PlanModifiers: replace, Description: "The name of one of your SSH keys."},
 			"disk_gb": schema.Int64Attribute{
-				Optional: true, PlanModifiers: []planmodifier.Int64{int64planmodifier.RequiresReplace()},
+				Optional: true, Computed: true, PlanModifiers: []planmodifier.Int64{int64planmodifier.UseStateForUnknown()},
 				Description: "System disk size in GB. Default 50, or the image's minimum if larger.",
 			},
-			"user_data": schema.StringAttribute{Optional: true, PlanModifiers: replace, Description: "cloud-init user data, as text."},
+			"user_data": schema.StringAttribute{Optional: true, Description: "cloud-init user data, as text."},
 			"delete_disk_with_server": schema.BoolAttribute{
 				Optional: true, Computed: true, Default: booldefault.StaticBool(true),
-				PlanModifiers: []planmodifier.Bool{boolplanmodifier.RequiresReplace()},
-				Description:   "Delete the system disk with the server. Default true.",
+				Description: "Delete the system disk with the server. Default true.",
+			},
+			"power_state": schema.StringAttribute{
+				Optional: true, Computed: true, PlanModifiers: keep,
+				Validators: []validator.String{oneOf{running, stopped, parked}},
+				Description: "running, stopped or parked, changed in place. A stopped server keeps its GPU and stays billed; " +
+					"parked releases the GPU and stops GPU billing, and keeps the disk. Leave it out to manage the state outside Terraform.",
 			},
 			"ssh_access": schema.SingleNestedAttribute{
 				Optional:    true,
@@ -100,7 +115,7 @@ func (r *serverResource) Schema(ctx context.Context, _ resource.SchemaRequest, r
 			"site":     schema.StringAttribute{Computed: true, PlanModifiers: keep, Description: "Site id, as a server type reports it."},
 			"ip":       schema.StringAttribute{Computed: true, PlanModifiers: keep, Description: "Private IPv4 address."},
 			"image_id": schema.StringAttribute{Computed: true, PlanModifiers: keep},
-			"timeouts": timeouts.Attributes(ctx, timeouts.Opts{Create: true, Delete: true}),
+			"timeouts": timeouts.Attributes(ctx, timeouts.Opts{Create: true, Update: true, Delete: true}),
 		},
 	}
 }
@@ -109,8 +124,7 @@ func (r *serverResource) Configure(_ context.Context, req resource.ConfigureRequ
 	r.c = clientFrom(req.ProviderData, &resp.Diagnostics)
 }
 
-// ModifyPlan keeps ssh_access's computed values while enabled doesn't change,
-// and marks them unknown when it does.
+// ModifyPlan decides what replaces the server and plans ssh_access.
 func (r *serverResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.Plan.Raw.IsNull() {
 		return // destroy
@@ -120,7 +134,94 @@ func (r *serverResource) ModifyPlan(ctx context.Context, req resource.ModifyPlan
 	if !req.State.Raw.IsNull() {
 		resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	}
-	if resp.Diagnostics.HasError() || plan.SSHAccess.IsNull() || plan.SSHAccess.IsUnknown() {
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if !req.State.Raw.IsNull() {
+		imported, d := req.Private.GetKey(ctx, importedKey)
+		resp.Diagnostics.Append(d...)
+		r.planReplace(ctx, plan, state, string(imported) == "true", resp)
+	}
+	planSSH(ctx, plan, state, resp)
+}
+
+// planReplace requires a new server for each launch option that really changed.
+// Two changes don't count: another way to write the same image or server type
+// (name or id), and, right after an import, an option the API doesn't report.
+func (r *serverResource) planReplace(ctx context.Context, plan, state serverModel, imported bool, resp *resource.ModifyPlanResponse) {
+	replace := func(name string) { resp.RequiresReplace.Append(path.Root(name)) }
+
+	if !plan.Image.Equal(state.Image) {
+		same, err := r.sameImage(ctx, plan.Image, state.ImageID)
+		if err != nil {
+			resp.Diagnostics.AddAttributeError(path.Root("image"), "Could not list images", err.Error())
+			return
+		}
+		if !same {
+			replace("image")
+		}
+	}
+	if !plan.ServerType.Equal(state.ServerType) {
+		same, err := r.sameServerType(ctx, plan.ServerType, state.ServerType)
+		if err != nil {
+			resp.Diagnostics.AddAttributeError(path.Root("server_type"), "Could not list server types", err.Error())
+			return
+		}
+		if !same {
+			replace("server_type")
+		}
+	}
+
+	unreported := func(name string, unknown bool) {
+		if !imported || !unknown {
+			replace(name)
+			return
+		}
+		resp.Diagnostics.AddAttributeWarning(path.Root(name), "Taken from the configuration as is",
+			"The server was imported and the API doesn't report "+name+", so Terraform records your value without checking "+
+				"or changing the server. To rebuild the server with it, use terraform apply -replace.")
+	}
+	if !plan.UserData.Equal(state.UserData) {
+		unreported("user_data", state.UserData.IsNull())
+	}
+	if !plan.DeleteDiskWithServer.Equal(state.DeleteDiskWithServer) {
+		unreported("delete_disk_with_server", true)
+	}
+	if !plan.DiskGB.IsUnknown() && !plan.DiskGB.Equal(state.DiskGB) {
+		unreported("disk_gb", state.DiskGB.IsNull())
+	}
+}
+
+// sameImage reports whether want (a name or an id) is the image the server was made from.
+func (r *serverResource) sameImage(ctx context.Context, want, imageID types.String) (bool, error) {
+	if want.IsUnknown() || r.c == nil || imageID.ValueString() == "" {
+		return false, nil
+	}
+	if want.Equal(imageID) {
+		return true, nil
+	}
+	all, err := r.c.Images(ctx)
+	return slices.ContainsFunc(all, func(i client.Image) bool {
+		return i.Id == imageID.ValueString() && i.Name == want.ValueString()
+	}), err
+}
+
+// sameServerType reports whether two values (names or ids) mean the same server type.
+func (r *serverResource) sameServerType(ctx context.Context, a, b types.String) (bool, error) {
+	if a.IsUnknown() || r.c == nil {
+		return false, nil
+	}
+	all, err := r.c.ServerTypes(ctx)
+	return slices.ContainsFunc(all, func(t client.ServerType) bool {
+		both := []string{t.Id, t.Name}
+		return slices.Contains(both, a.ValueString()) && slices.Contains(both, b.ValueString())
+	}), err
+}
+
+// planSSH keeps ssh_access's computed values while enabled doesn't change,
+// and marks them unknown when it does.
+func planSSH(ctx context.Context, plan, state serverModel, resp *resource.ModifyPlanResponse) {
+	if plan.SSHAccess.IsNull() || plan.SSHAccess.IsUnknown() {
 		return
 	}
 	want := sshEnabled(plan.SSHAccess)
@@ -165,23 +266,128 @@ func sshObject(enabled bool, a *client.SshAccess) types.Object {
 	return o
 }
 
+// powerOf is the power_state a status means, or "" while the server is between states.
+func powerOf(status string) string {
+	switch status {
+	case "active":
+		return running
+	case stopped, parked:
+		return status
+	}
+	return ""
+}
+
+// powerAction is the next action from one power state towards another. A parked
+// server has to run before it can be stopped.
+func powerAction(have, want string) string {
+	switch {
+	case have == parked:
+		return "resume"
+	case want == running:
+		return "start"
+	case want == parked:
+		return "park"
+	}
+	return "stop"
+}
+
+// setPower takes the server to the wanted power state and waits until it's there.
+func (r *serverResource) setPower(ctx context.Context, id, want string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	have := ""
+	settle := func(what string, from string) error {
+		moved, unchanged := false, 0
+		return waitFor(ctx, time.Until(deadline).Round(time.Second), what, func() (bool, error) {
+			s, err := r.c.Server(ctx, id)
+			if err != nil {
+				return false, err
+			}
+			if s.Status == "error" {
+				return false, fmt.Errorf("the server failed: %s", deref(s.ErrorReason))
+			}
+			have = powerOf(s.Status)
+			if have == "" {
+				moved = true
+				return false, nil
+			}
+			if have != from {
+				return true, nil
+			}
+			// Back where it started: the action was accepted and then failed.
+			if unchanged++; moved || unchanged >= 3 {
+				if from == parked {
+					return false, fmt.Errorf("the server is still parked: there may be no free GPU of its type; try again later")
+				}
+				return false, fmt.Errorf("the server went back to %s", from)
+			}
+			return false, nil
+		})
+	}
+	if err := settle("the server's current action to finish", ""); err != nil {
+		return err
+	}
+	for have != want {
+		if time.Now().After(deadline) {
+			return fmt.Errorf("timed out after %s; the server is %s", timeout, have)
+		}
+		action, from := powerAction(have, want), have
+		if err := r.c.ServerAction(ctx, id, action); err != nil {
+			return fmt.Errorf("%s: %w", action, err)
+		}
+		if err := settle("the server to "+action, from); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func privateIP(s *client.Server) types.String {
+	for _, a := range deref(s.Addresses) {
+		if a.Version == 4 {
+			return types.StringValue(a.Ip)
+		}
+	}
+	return types.StringNull()
+}
+
+// fillDisk sets disk_gb, when it isn't known, from the server's system disk: its
+// only bootable volume. The size is informational, so a failed read leaves it null.
+func (r *serverResource) fillDisk(ctx context.Context, m *serverModel, s *client.Server) {
+	if !m.DiskGB.IsNull() && !m.DiskGB.IsUnknown() {
+		return
+	}
+	m.DiskGB = types.Int64Null()
+	size, disks := 0, 0
+	for _, id := range deref(s.VolumeIds) {
+		v, err := r.c.Volume(ctx, id)
+		if err != nil {
+			return
+		}
+		if deref(v.Bootable) {
+			size, disks = v.SizeGb, disks+1
+		}
+	}
+	if disks == 1 {
+		m.DiskGB = types.Int64Value(int64(size))
+	}
+}
+
 // fill copies what the API reports into the model. Inputs the user gave
 // (server_type, image, ssh_key) stay as written unless empty (import).
 func fill(m *serverModel, s *client.Server) {
 	m.ID = types.StringValue(s.Id)
 	m.Name = types.StringValue(s.Name)
 	m.Status = types.StringValue(s.Status)
+	if now := powerOf(s.Status); now != "" {
+		m.PowerState = types.StringValue(now)
+	} else if m.PowerState.IsUnknown() {
+		m.PowerState = types.StringNull()
+	}
 	m.Site = types.StringNull()
 	if s.Site != nil {
 		m.Site = types.StringValue(s.Site.Id)
 	}
-	m.IP = types.StringNull()
-	for _, a := range deref(s.Addresses) {
-		if a.Version == 4 {
-			m.IP = types.StringValue(a.Ip)
-			break
-		}
-	}
+	m.IP = privateIP(s)
 	m.ImageID = types.StringValue(deref(s.ImageId))
 	if m.ServerType.IsNull() {
 		m.ServerType = types.StringValue(deref(s.ServerType))
@@ -213,7 +419,7 @@ func (r *serverResource) Create(ctx context.Context, req resource.CreateRequest,
 		SshKey:               m.SSHKey.ValueString(),
 		DeleteDiskWithServer: m.DeleteDiskWithServer.ValueBoolPointer(),
 	}
-	if !m.DiskGB.IsNull() {
+	if !m.DiskGB.IsNull() && !m.DiskGB.IsUnknown() {
 		n := int(m.DiskGB.ValueInt64())
 		in.DiskGb = &n
 	}
@@ -226,8 +432,11 @@ func (r *serverResource) Create(ctx context.Context, req resource.CreateRequest,
 		return
 	}
 	// Saved before waiting: if the wait fails the server is tainted, not lost.
-	ssh := m.SSHAccess
+	ssh, power := m.SSHAccess, m.PowerState.ValueString()
 	fill(&m, created)
+	if m.DiskGB.IsUnknown() {
+		m.DiskGB = types.Int64Null()
+	}
 	m.SSHAccess = ssh
 	if !ssh.IsNull() {
 		m.SSHAccess = sshObject(false, nil)
@@ -251,6 +460,7 @@ func (r *serverResource) Create(ctx context.Context, req resource.CreateRequest,
 	})
 	if last != nil {
 		fill(&m, last)
+		r.fillDisk(ctx, &m, last)
 	}
 	if err != nil {
 		resp.Diagnostics.Append(resp.State.Set(ctx, &m)...)
@@ -270,6 +480,17 @@ func (r *serverResource) Create(ctx context.Context, req resource.CreateRequest,
 		}
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &m)...)
+	if power == "" || power == running {
+		return
+	}
+	timeout, d = m.Timeouts.Update(ctx, defaultUpdateTimeout)
+	resp.Diagnostics.Append(d...)
+	if err := r.setPower(ctx, m.ID.ValueString(), power, timeout); err != nil {
+		resp.Diagnostics.AddError("The server was created but isn't "+power, err.Error())
+		return
+	}
+	m.PowerState, m.Status = types.StringValue(power), types.StringValue(power)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &m)...)
 }
 
 func (r *serverResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -288,6 +509,7 @@ func (r *serverResource) Read(ctx context.Context, req resource.ReadRequest, res
 		return
 	}
 	fill(&m, s)
+	r.fillDisk(ctx, &m, s)
 	if !m.SSHAccess.IsNull() {
 		a, err := r.c.SSHAccess(ctx, s.Id)
 		if err != nil {
@@ -307,6 +529,23 @@ func (r *serverResource) Update(ctx context.Context, req resource.UpdateRequest,
 		return
 	}
 	id := state.ID.ValueString()
+	timeout, d := plan.Timeouts.Update(ctx, defaultUpdateTimeout)
+	resp.Diagnostics.Append(d...)
+	power := plan.PowerState.ValueString()
+	setPower := func() bool {
+		if power == "" || plan.PowerState.Equal(state.PowerState) {
+			return true
+		}
+		if err := r.setPower(ctx, id, power, timeout); err != nil {
+			resp.Diagnostics.AddError("The server isn't "+power, err.Error())
+			return false
+		}
+		return true
+	}
+	// SSH access needs a running server: start before opening it, stop after.
+	if power == running && !setPower() {
+		return
+	}
 	want := !plan.SSHAccess.IsNull() && sshEnabled(plan.SSHAccess)
 	had := !state.SSHAccess.IsNull() && sshEnabled(state.SSHAccess)
 	switch {
@@ -326,14 +565,21 @@ func (r *serverResource) Update(ctx context.Context, req resource.UpdateRequest,
 			plan.SSHAccess = sshObject(false, nil)
 		}
 	}
+	if power != running && !setPower() {
+		return
+	}
 	s, err := r.c.Server(ctx, id)
 	if err != nil {
 		resp.Diagnostics.AddError("Could not read the server", err.Error())
 		return
 	}
-	ssh := plan.SSHAccess
+	planned := plan.PowerState
 	fill(&plan, s)
-	plan.SSHAccess = ssh
+	if !planned.IsUnknown() {
+		plan.PowerState = planned // a change made elsewhere since the plan shows up in the next one
+	}
+	r.fillDisk(ctx, &plan, s)
+	resp.Diagnostics.Append(resp.Private.SetKey(ctx, importedKey, []byte("false"))...)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -367,4 +613,5 @@ func (r *serverResource) Delete(ctx context.Context, req resource.DeleteRequest,
 
 func (r *serverResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
+	resp.Diagnostics.Append(resp.Private.SetKey(ctx, importedKey, []byte("true"))...)
 }
