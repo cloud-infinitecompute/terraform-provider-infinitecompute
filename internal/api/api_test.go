@@ -79,3 +79,37 @@ func TestCreateSendsTheIdempotencyKey(t *testing.T) {
 		t.Fatalf("got %v %v", s, err)
 	}
 }
+
+func TestServersAndVolumesFollowCursors(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		item := `{"id":"%s","name":"n","status":"available","size_gb":1}`
+		if r.URL.Query().Get("cursor") == "" {
+			fmt.Fprintf(w, `{"data":[`+item+`],"next_cursor":"c2"}`, "a")
+			return
+		}
+		fmt.Fprintf(w, `{"data":[`+item+`],"next_cursor":null}`, "b")
+	}))
+	defer srv.Close()
+	c, _ := New(srv.URL, "k", "test")
+	servers, err := c.Servers(context.Background())
+	if err != nil || len(servers) != 2 || servers[1].Id != "b" {
+		t.Fatalf("got %v %v", servers, err)
+	}
+	volumes, err := c.Volumes(context.Background())
+	if err != nil || len(volumes) != 2 || volumes[1].Id != "b" {
+		t.Fatalf("got %v %v", volumes, err)
+	}
+}
+
+func TestServerActionErrorsKeepTheCode(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(402)
+		fmt.Fprint(w, `{"error":{"code":"insufficient_credit","message":"Top up.","request_id":"req-1"}}`)
+	}))
+	defer srv.Close()
+	c, _ := New(srv.URL, "k", "test")
+	var e *Error
+	if err := c.ServerAction(context.Background(), "s", "resume"); !errors.As(err, &e) || e.Code != "insufficient_credit" {
+		t.Fatalf("got %v", err)
+	}
+}
