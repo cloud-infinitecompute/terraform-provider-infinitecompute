@@ -113,3 +113,18 @@ func TestServerActionErrorsKeepTheCode(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 }
+
+func TestARefusalKeepsItsCodeAndMessage(t *testing.T) {
+	for code, status := range map[string]int{"budget_exceeded": 402, "approval_required": 403} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(status)
+			fmt.Fprintf(w, `{"error":{"code":%q,"message":"What to do.","request_id":"req-1","details":{"limit":"5.00"}}}`, code)
+		}))
+		c, _ := New(srv.URL, "k", "test")
+		err := c.ServerAction(context.Background(), "s", "resume")
+		srv.Close()
+		if want := "What to do. (" + code + ", request req-1)"; err == nil || err.Error() != want {
+			t.Fatalf("got %v, want %s", err, want)
+		}
+	}
+}
