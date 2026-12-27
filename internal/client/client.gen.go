@@ -223,7 +223,7 @@ type Server struct {
 
 // ServerAction defines model for ServerAction.
 type ServerAction struct {
-	// Action start, stop, reboot, park (frees the GPU, stops GPU billing, keeps the disk) or resume (from parked)
+	// Action start, stop, reboot, park (releases the GPU, stops GPU billing, keeps the disk) or resume (from parked)
 	Action string `json:"action"`
 
 	// Hard reboot only: a hard reboot (power cycle)

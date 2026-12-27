@@ -96,5 +96,11 @@ func (p *icProvider) DataSources(context.Context) []func() datasource.DataSource
 	return []func() datasource.DataSource{
 		newServerTypeDataSource,
 		newImageDataSource,
+		newServerTypesDataSource,
+		newImagesDataSource,
+		newServersDataSource,
+		newVolumesDataSource,
+		newSSHKeysDataSource,
+		newUsageDataSource,
 	}
 }

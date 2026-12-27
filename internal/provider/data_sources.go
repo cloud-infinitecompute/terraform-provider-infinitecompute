@@ -39,7 +39,7 @@ func (d *serverTypeDataSource) Metadata(_ context.Context, req datasource.Metada
 
 func (d *serverTypeDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		Description: "One server type this project can launch, found by name or by GPU model and site. Exactly one must match.",
+		Description: "One server type this project can launch, found by name or by GPU model, GPU count and site. Exactly one must match; infinitecompute_server_types lists them all.",
 		Attributes: map[string]schema.Attribute{
 			"name":           schema.StringAttribute{Optional: true, Computed: true},
 			"gpu_model":      schema.StringAttribute{Optional: true, Computed: true, Description: `GPU model id, e.g. h100 or rtx6000a; "none" for CPU-only types.`},
@@ -48,7 +48,7 @@ func (d *serverTypeDataSource) Schema(_ context.Context, _ datasource.SchemaRequ
 			"vcpus":          schema.Int64Attribute{Computed: true},
 			"ram_gb":         schema.Float64Attribute{Computed: true},
 			"gpu_name":       schema.StringAttribute{Computed: true},
-			"gpu_count":      schema.Int64Attribute{Computed: true},
+			"gpu_count":      schema.Int64Attribute{Optional: true, Computed: true, Description: "GPUs per server; 0 for CPU-only types."},
 			"price_per_hour": schema.StringAttribute{Computed: true, Description: "Decimal string; empty when not priced."},
 			"currency":       schema.StringAttribute{Computed: true},
 		},
@@ -66,10 +66,19 @@ func gpuModelOf(t client.ServerType) string {
 	return t.Gpu.Model
 }
 
-func matchServerTypes(all []client.ServerType, name, gpu, site string) []client.ServerType {
+func gpuCountOf(t client.ServerType) int64 {
+	if t.Gpu == nil {
+		return 0
+	}
+	return int64(t.Gpu.Count)
+}
+
+// matchServerTypes: an empty filter, or a null count, matches everything.
+func matchServerTypes(all []client.ServerType, name, gpu, site string, count types.Int64) []client.ServerType {
 	var out []client.ServerType
 	for _, t := range all {
-		if (name == "" || t.Name == name) && (gpu == "" || gpuModelOf(t) == gpu) && (site == "" || t.Site.Id == site) {
+		if (name == "" || t.Name == name) && (gpu == "" || gpuModelOf(t) == gpu) &&
+			(site == "" || t.Site.Id == site) && (count.IsNull() || gpuCountOf(t) == count.ValueInt64()) {
 			out = append(out, t)
 		}
 	}
@@ -87,23 +96,23 @@ func (d *serverTypeDataSource) Read(ctx context.Context, req datasource.ReadRequ
 		resp.Diagnostics.AddError("Could not list server types", err.Error())
 		return
 	}
-	found := matchServerTypes(all, m.Name.ValueString(), m.GPUModel.ValueString(), m.Site.ValueString())
+	found := matchServerTypes(all, m.Name.ValueString(), m.GPUModel.ValueString(), m.Site.ValueString(), m.GPUCount)
 	if len(found) != 1 {
 		names := make([]string, 0, len(found))
 		for _, t := range found {
 			names = append(names, t.Name)
 		}
 		resp.Diagnostics.AddError("No single server type matches",
-			fmt.Sprintf("%d match (%s). Narrow it with name, gpu_model or site.", len(found), strings.Join(names, ", ")))
+			fmt.Sprintf("%d match (%s). Narrow it with name, gpu_model, gpu_count or site.", len(found), strings.Join(names, ", ")))
 		return
 	}
 	t := found[0]
 	m.ID, m.Name, m.Site = types.StringValue(t.Id), types.StringValue(t.Name), types.StringValue(t.Site.Id)
 	m.GPUModel = types.StringValue(gpuModelOf(t))
-	m.VCPUs, m.RAMGB = types.Int64Value(int64(t.Vcpus)), types.Float64Value(float64(t.RamGb))
-	m.GPUName, m.GPUCount = types.StringValue(""), types.Int64Value(0)
+	m.VCPUs, m.RAMGB = types.Int64Value(int64(t.Vcpus)), types.Float64Value(widen(t.RamGb))
+	m.GPUName, m.GPUCount = types.StringValue(""), types.Int64Value(gpuCountOf(t))
 	if t.Gpu != nil {
-		m.GPUName, m.GPUCount = types.StringValue(t.Gpu.Name), types.Int64Value(int64(t.Gpu.Count))
+		m.GPUName = types.StringValue(t.Gpu.Name)
 	}
 	m.Price, m.Currency = types.StringValue(""), types.StringValue("")
 	if t.Price != nil {

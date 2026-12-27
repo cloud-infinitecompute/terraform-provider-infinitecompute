@@ -79,3 +79,52 @@ func TestCreateSendsTheIdempotencyKey(t *testing.T) {
 		t.Fatalf("got %v %v", s, err)
 	}
 }
+
+func TestServersAndVolumesFollowCursors(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		item := `{"id":"%s","name":"n","status":"available","size_gb":1}`
+		if r.URL.Query().Get("cursor") == "" {
+			fmt.Fprintf(w, `{"data":[`+item+`],"next_cursor":"c2"}`, "a")
+			return
+		}
+		fmt.Fprintf(w, `{"data":[`+item+`],"next_cursor":null}`, "b")
+	}))
+	defer srv.Close()
+	c, _ := New(srv.URL, "k", "test")
+	servers, err := c.Servers(context.Background())
+	if err != nil || len(servers) != 2 || servers[1].Id != "b" {
+		t.Fatalf("got %v %v", servers, err)
+	}
+	volumes, err := c.Volumes(context.Background())
+	if err != nil || len(volumes) != 2 || volumes[1].Id != "b" {
+		t.Fatalf("got %v %v", volumes, err)
+	}
+}
+
+func TestServerActionErrorsKeepTheCode(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(402)
+		fmt.Fprint(w, `{"error":{"code":"insufficient_credit","message":"Top up.","request_id":"req-1"}}`)
+	}))
+	defer srv.Close()
+	c, _ := New(srv.URL, "k", "test")
+	var e *Error
+	if err := c.ServerAction(context.Background(), "s", "resume"); !errors.As(err, &e) || e.Code != "insufficient_credit" {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestARefusalKeepsItsCodeAndMessage(t *testing.T) {
+	for code, status := range map[string]int{"budget_exceeded": 402, "approval_required": 403} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(status)
+			fmt.Fprintf(w, `{"error":{"code":%q,"message":"What to do.","request_id":"req-1","details":{"limit":"5.00"}}}`, code)
+		}))
+		c, _ := New(srv.URL, "k", "test")
+		err := c.ServerAction(context.Background(), "s", "resume")
+		srv.Close()
+		if want := "What to do. (" + code + ", request req-1)"; err == nil || err.Error() != want {
+			t.Fatalf("got %v, want %s", err, want)
+		}
+	}
+}
