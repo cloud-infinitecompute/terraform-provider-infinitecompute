@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
 ### Added
 - `power_state` on `infinitecompute_server` (`running`, `stopped`, `parked`): start, stop, park and resume in place, with an `update` timeout.
