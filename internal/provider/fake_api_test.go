@@ -173,6 +173,10 @@ func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 		if s["status"] == "deleting" {
 			delete(f.servers, parts[1])
 		}
+		if s["status"] == "parked" { // a parked server is on no host, and the API then reports no site
+			s = maps.Clone(s)
+			s["site"] = nil
+		}
 		writeJSON(w, 200, s)
 	case "DELETE servers/{id}":
 		s, ok := f.servers[parts[1]]

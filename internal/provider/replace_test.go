@@ -96,6 +96,25 @@ func TestImportThenApplyKeepsTheServer(t *testing.T) {
 	})
 }
 
+// The API reports no site for a parked server, so an import can't know it until the resume.
+func TestImportParkedThenResume(t *testing.T) {
+	pollEvery = 5 * time.Millisecond
+	f, srv := newFakeAPI(t)
+	f.servers["srv-old"] = map[string]any{"id": "srv-old", "name": "train", "status": "parked", "server_type": "ada-1x",
+		"image_id": "img-ada", "ssh_key": "laptop", "site": map[string]any{"id": "site-a", "name": "Site A"}, "volume_ids": []string{"b"}}
+	f.volumes["b"] = map[string]any{"id": "b", "name": "", "size_gb": 50, "status": "in_use", "bootable": true, "attached_to": []string{"srv-old"}}
+	f.creates = 1
+	config := serverConfig(srv.URL, `power_state = "running"`)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		Steps: []resource.TestStep{
+			{Config: config, ResourceName: "infinitecompute_server.s", ImportState: true, ImportStateId: "srv-old", ImportStatePersist: true},
+			{Config: config, ConfigPlanChecks: planned(plancheck.ResourceActionUpdate),
+				Check: resource.ComposeTestCheckFunc(serverAttr("status", "active"), serverAttr("site", "site-a"), f.did("resume"))},
+		},
+	})
+}
+
 func TestImportedDiskSizeIsReal(t *testing.T) {
 	pollEvery = 5 * time.Millisecond
 	f, srv := newFakeAPI(t)

@@ -77,6 +77,8 @@ func (r *serverResource) Metadata(_ context.Context, req resource.MetadataReques
 func (r *serverResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	replace := []planmodifier.String{stringplanmodifier.RequiresReplace()}
 	keep := []planmodifier.String{stringplanmodifier.UseStateForUnknown()}
+	// for what the API may not report yet, such as the site of a server imported while parked
+	keepKnown := []planmodifier.String{stringplanmodifier.UseNonNullStateForUnknown()}
 	resp.Schema = schema.Schema{
 		Description: "A GPU or CPU server. It boots from a new volume on its site's backed-up storage.",
 		Attributes: map[string]schema.Attribute{
@@ -112,8 +114,8 @@ func (r *serverResource) Schema(ctx context.Context, _ resource.SchemaRequest, r
 				},
 			},
 			"status":   schema.StringAttribute{Computed: true, Description: "building, active, busy, stopped, parked, deleting or error."},
-			"site":     schema.StringAttribute{Computed: true, PlanModifiers: keep, Description: "Site id, as a server type reports it."},
-			"ip":       schema.StringAttribute{Computed: true, PlanModifiers: keep, Description: "Private IPv4 address."},
+			"site":     schema.StringAttribute{Computed: true, PlanModifiers: keepKnown, Description: "Site id, as a server type reports it."},
+			"ip":       schema.StringAttribute{Computed: true, PlanModifiers: keepKnown, Description: "Private IPv4 address."},
 			"image_id": schema.StringAttribute{Computed: true, PlanModifiers: keep},
 			"timeouts": timeouts.Attributes(ctx, timeouts.Opts{Create: true, Update: true, Delete: true}),
 		},
@@ -383,9 +385,10 @@ func fill(m *serverModel, s *client.Server) {
 	} else if m.PowerState.IsUnknown() {
 		m.PowerState = types.StringNull()
 	}
-	m.Site = types.StringNull()
 	if s.Site != nil {
 		m.Site = types.StringValue(s.Site.Id)
+	} else if m.Site.IsUnknown() { // the API reports no site while parked; the server's disk keeps it where it was
+		m.Site = types.StringNull()
 	}
 	m.IP = privateIP(s)
 	m.ImageID = types.StringValue(deref(s.ImageId))

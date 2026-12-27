@@ -66,7 +66,7 @@ func TestPowerStateChangesInPlace(t *testing.T) {
 		return resource.TestStep{
 			Config:           serverConfig(srv.URL, `power_state = "`+state+`"`),
 			ConfigPlanChecks: planned(plancheck.ResourceActionUpdate),
-			Check:            resource.ComposeTestCheckFunc(serverAttr("power_state", state), serverAttr("status", status), f.did(actions...)),
+			Check:            resource.ComposeTestCheckFunc(serverAttr("power_state", state), serverAttr("status", status), serverAttr("site", "site-a"), f.did(actions...)),
 		}
 	}
 	resource.UnitTest(t, resource.TestCase{
